@@ -66,6 +66,25 @@ Two rules the tools enforce rather than merely document:
   spans 30 · prompts/configs 30 · extraction logs 7 · trace logs 4. An empty result on an old
   call usually means the evidence aged out, not that nothing happened.
 
+## Heavy-query budget: one at a time
+
+`count_spans`, `search_trace_logs` and `slowest_calls` scan raw spans or logs, so the backend
+meters them together (`rate_limit("heavy")` and `heavy_query_slot` in `squadrun/lens`): a few
+requests a minute for each person (`LENS_HEAVY_RATE_LIMIT_PER_MIN`, default 10; every retry
+this client makes counts) and a few running at once for everyone (`LENS_HEAVY_QUERY_CONCURRENCY`,
+default 4). An agent that sends eight of them in parallel gets 429s whatever each query asks
+for, and tends to conclude that Lens is down. The server instructions, the client notes and
+the three tool descriptions all say to send them one at a time, and name what costs none of
+that budget:
+
+- counts of several event names or nodes: one `event_counts_over_time` or
+  `error_counts_over_time` request (5-minute views);
+- how many calls match a filter: `list_calls` with `limit=1`; `total` is the full match count;
+- log lines of known calls: `download_trace_logs`, then grep the files.
+
+When retries run out, a 429 is reported as a rate limit with the server's own text, apart from
+a 503 capacity shed. Neither means Lens is down.
+
 ## Install / update
 
 There is no package registry and no auto-update: each machine runs whatever commit

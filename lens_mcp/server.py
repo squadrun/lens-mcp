@@ -267,6 +267,11 @@ file; analyse that file instead of reading spans into context.
 
 Never take a percentile from raw span rows; use `aggregate_spans` or \
 `aggregate_calls`.
+
+`count_spans`, `search_trace_logs` and `slowest_calls` share one small \
+per-person budget of requests a minute: send them one at a time, never as a \
+parallel batch. Several event names in one request: `event_counts_over_time`. \
+How many calls match: `list_calls` with limit=1, then read its total.
 """
 
 mcp = FastMCP("lens", instructions=_SERVER_INSTRUCTIONS, lifespan=lifespan)
@@ -337,6 +342,16 @@ def _retry_sleep(resp: httpx.Response | None, attempt: int) -> float:
     return min(0.5 * 2**attempt, 8.0)
 
 
+def _detail_suffix(resp: httpx.Response) -> str:
+    """The server's own `detail` text as ": <text>", or "" when the body carries none."""
+    try:
+        body = resp.json()
+    except ValueError:
+        return ""
+    detail = body.get("detail") if isinstance(body, dict) else None
+    return f": {detail.strip()[:300]}" if isinstance(detail, str) and detail.strip() else ""
+
+
 async def _get(ctx: Context, path: str, params: dict | None = None) -> dict:
     await _ensure_auth(ctx)
     client = _client(ctx)
@@ -371,13 +386,24 @@ async def _get(ctx: Context, path: str, params: dict | None = None) -> dict:
             if attempt < _MAX_RETRIES:
                 await asyncio.sleep(_retry_sleep(resp, attempt))
                 continue
+            if resp.status_code == 429:
+                # The caller's own per-minute budget is spent, which a parallel batch of heavy
+                # tools does in seconds. Name the cause, so the caller stops batching.
+                raise RuntimeError(
+                    f"lens rate limit (HTTP 429) after {_MAX_RETRIES + 1} attempts"
+                    f"{_detail_suffix(resp)} — your query is fine and Lens is up; your own "
+                    f"requests-a-minute budget is spent, and every attempt counts. Wait for "
+                    f"the next minute. The heavy budget is the small one, shared by "
+                    f"count_spans, search_trace_logs and slowest_calls: send those one at a "
+                    f"time, never as a parallel batch."
+                )
             if resp.status_code in _LOAD_SHED_STATUS:
-                # Exhausted retries on a deliberate shed — the query is fine, the server is busy
-                # or you are rate-limited. Say so, so the caller slows down instead of hammering.
+                # Exhausted retries on a deliberate shed — the query is fine, the server is busy.
+                # Say so, so the caller slows down instead of hammering.
                 raise RuntimeError(
                     f"lens is shedding load (HTTP {resp.status_code}) after {_MAX_RETRIES + 1} "
-                    f"attempts — your query is fine, the server is at capacity or you are "
-                    f"rate-limited. Wait a moment and retry, or narrow the query."
+                    f"attempts — your query is fine, the server is at capacity. "
+                    f"Wait a moment and retry, or narrow the query."
                 )
 
         try:
@@ -443,6 +469,21 @@ For more than a couple of calls, do not read spans into context. `export_spans` 
 `export_turn_latency` page every call to a local 0600 file and return only its path; analyse
 it with Bash. To read a little: `get_call_spans` / `list_calls` take
 `fields="a,b,metadata.k"` and `get_call_spans` takes `event_name` (cheapest single-event read).
+
+### Heavy queries share a small budget — send them one at a time
+count_spans, search_trace_logs and slowest_calls scan raw spans or logs, so the
+backend meters them together: a few requests a minute for each person (10 by default,
+and every retry this client makes counts) and a few running at once for everyone
+(4 by default). A parallel batch of them is refused with 429 or 503 whatever each
+query asks for. Send them one at a time, and prefer what costs none of that budget:
+- counts of several event names or nodes: one event_counts_over_time or
+  error_counts_over_time request (5-minute views, 90 days);
+- how many calls match a filter: list_calls with limit=1 — `total` is the full
+  match count, not the page size;
+- log lines of calls you already know: download_trace_logs, then grep the files.
+A 429 means your own minute is spent; a 503 "at capacity" means everyone's slots are
+taken. Neither means Lens is down or the query is wrong: wait, then continue one
+call at a time. A 503 that starts "Disabled" is permanent; do what its text says.
 
 ### Retention differs per table
 call_metadata 6 months · call_spans 30 days · call_prompts / call_configs 30 days
@@ -2343,6 +2384,11 @@ async def list_calls(
     Returns: call_id, duration_ms, total_turns, error_count, providers,
     start_time, status, entity_status, warmup_ms, and flags.
 
+    `total` in the result is the full match count, not the page size: to answer
+    "how many calls", pass limit=1 and read it. A whole row is about 40 keys
+    (over 1 KB), so a large limit without fields= can exceed what a client
+    accepts as one tool result.
+
     Args:
         campaign_id: Filter by campaign.
         voice_mission_id: Filter by voice mission (a campaign contains many).
@@ -2506,6 +2552,11 @@ async def count_spans(
     Use this when someone asks "how many?" — returns the exact count and
     number of affected calls. Fast because it's just a COUNT query on
     indexed columns, no row data transferred.
+
+    BUDGET: shares a small per-person requests-a-minute budget with
+    search_trace_logs and slowest_calls — send these one at a time, not as a
+    parallel batch. For several event names, one event_counts_over_time
+    request returns them all and costs none of it.
 
     Without campaign_id, agent_config_id or prompt_ref the window is at most one
     day: count one day per call and add the span counts. Affected calls do not
@@ -3218,6 +3269,9 @@ async def slowest_calls(
     Takes the same metric= as aggregate_spans, so it also ranks calls by prompt
     size: metric="metadata:prompt_tokens", event_name="llm.usage", order_by="max".
 
+    BUDGET: shares a small per-person requests-a-minute budget with count_spans
+    and search_trace_logs — send these one at a time, not as a parallel batch.
+
     WINDOW LIMIT: without campaign_id, agent_config_id or prompt_ref the window is
     bounded to 2 hours, because ranking a whole cohort groups every span by call.
     The default window is 6 hours, so an unscoped call must pass a window of at
@@ -3328,6 +3382,10 @@ async def search_trace_logs(
 
     Searches log message bodies. Use get_call_spans to inspect structured spans
     for a known call.
+
+    BUDGET: shares a small per-person requests-a-minute budget with count_spans
+    and slowest_calls — send these one at a time, not as a parallel batch. To
+    walk a period in slices, page them sequentially.
 
     Examples:
         search_trace_logs("rate limit exceeded")
