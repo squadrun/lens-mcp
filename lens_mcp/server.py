@@ -58,15 +58,16 @@ _CALLS_PAGE_FALLBACK = 100
 _MAX_CALLS_SCAN = 1000
 _SPAN_PAGE_SIZE = 500  # get_call_spans page: the backend's default, sized for token cost
 # Whole-call fetches ask for the backend's per-call maximum. Paging /call/{id}/spans re-sorts the
-# call on every page and is not stable across equal timestamps; the backend measured no call above
-# 5000 spans, so one request per call is the normal case.
-# Older ext backends cap /call/{id}/spans at 500 (raised by squadrun/lens#98): same 422 fallback.
-_SPAN_FETCH_SIZE = 5000
+# call on every page and is not stable across equal timestamps, so one request per call is the
+# normal case. Older ext backends cap /call/{id}/spans at 500; _get_capped negotiates down on 422.
+_SPAN_FETCH_SIZE = 2000
 _SPAN_FETCH_FALLBACK = 500
 _MAX_SPANS_PER_CALL = 10_000  # beyond any real call, bounds runaway paging
-# Current per-request cap by kind; lowered once on a 422 from a backend that predates lens#98.
+# Current per-request cap by kind; lowered once on a 422 from an older backend.
 _page_caps = {"spans": _SPAN_FETCH_SIZE, "calls": _CALLS_PAGE}
 _COHORT_CONCURRENCY = 8
+_EE_FIELDS = frozenset({"ee_status", "ee_model", "ee_fail_reason"})
+_KEEPALIVE_EXPIRY_S = 30.0  # >5s httpx default to reuse TLS across turns, <60s typical ALB idle timeout
 # A fleet-wide trace-log scan and a sort on a non-indexed span column both read/sort the whole
 # matched set. Safe over a short window; unbounded they pressure the box. Cap the window to 2h
 # unless a high-selectivity filter (campaign_id/agent_config_id/prompt_ref) narrows first.
@@ -239,6 +240,11 @@ async def lifespan(server: FastMCP):
     async with httpx.AsyncClient(
         base_url=BASE_URL,
         timeout=TIMEOUT,
+        limits=httpx.Limits(
+            max_connections=100,
+            max_keepalive_connections=20,
+            keepalive_expiry=_KEEPALIVE_EXPIRY_S,
+        ),
     ) as client:
         yield {"client": client, "authenticated": False}
 
@@ -306,6 +312,69 @@ def _out(data: dict | list) -> dict[str, Any]:
     )
 
 
+async def _report_progress(ctx: Context | None, progress: float, total: float | None = None) -> None:
+    """Emit an MCP progress notification when supported by the client context; no-op otherwise."""
+    fn = getattr(ctx, "report_progress", None)
+    if fn is None:
+        return
+    with suppress(Exception):
+        await fn(progress, total)
+
+
+def _iso_to_ms(value: str | None) -> int | None:
+    """Convert an ISO8601 timestamp (naive assumed UTC) to epoch ms, or None if unparseable."""
+    if not value or not isinstance(value, str):
+        return None
+    try:
+        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        return int(dt.timestamp() * 1000)
+    except ValueError:
+        return None
+
+
+def _extract_error_detail(resp: httpx.Response) -> str | None:
+    """Pull a human-readable detail/error string from a JSON 4xx response body."""
+    try:
+        body = resp.json()
+    except ValueError:
+        return None
+    if not isinstance(body, dict):
+        return None
+    detail = body.get("detail") or body.get("error")
+    if isinstance(detail, str) and detail.strip():
+        return detail.strip()[:1000]
+    if isinstance(detail, list) and detail:
+        return json.dumps(detail, separators=(",", ":"), ensure_ascii=False)[:1000]
+    return None
+
+
+def _extract_422_limit_cap(resp: httpx.Response) -> int | None:
+    """Extract FastAPI/Pydantic's `ctx.le` cap from a 422 validation error on `limit`."""
+    try:
+        body = resp.json()
+    except ValueError:
+        return None
+    detail = body.get("detail") if isinstance(body, dict) else None
+    if not isinstance(detail, list):
+        return None
+    for item in detail:
+        if not isinstance(item, dict):
+            continue
+        loc = item.get("loc")
+        ctx_obj = item.get("ctx")
+        if (
+            isinstance(loc, list)
+            and loc
+            and loc[-1] == "limit"
+            and isinstance(ctx_obj, dict)
+            and isinstance(ctx_obj.get("le"), int)
+        ):
+            return ctx_obj["le"]
+    return None
+
+
 async def _ensure_auth(ctx: Context) -> None:
     lc = ctx.request_context.lifespan_context
     if lc["authenticated"]:
@@ -354,8 +423,19 @@ async def _get(ctx: Context, path: str, params: dict | None = None) -> dict:
             continue
 
         if resp.status_code == 401:
-            _clear_cached_token()
-            _set_auth(client, await _authenticate(client))
+            rejected = client.headers.get("Authorization", "")
+            rejected_token = rejected.removeprefix("Bearer ") if rejected.startswith("Bearer ") else None
+            fresh = _load_cached_token()
+            if fresh and fresh != rejected_token and _is_token_valid(fresh):
+                # User re-ran `lens-mcp auth` in another shell — adopt the new token without wiping it.
+                _set_auth(client, {"Authorization": f"Bearer {fresh}"})
+            else:
+                if rejected_token is None or fresh == rejected_token:
+                    _clear_cached_token()
+                lc = ctx.request_context.lifespan_context
+                lc["authenticated"] = False
+                _set_auth(client, await _authenticate(client))
+                lc["authenticated"] = True
             resp = await client.get(url, params=params)
 
         if resp.status_code == 503:
@@ -383,17 +463,13 @@ async def _get(ctx: Context, path: str, params: dict | None = None) -> dict:
         try:
             resp.raise_for_status()
         except httpx.HTTPStatusError as exc:
-            if resp.status_code != 413:
+            if not (400 <= resp.status_code < 500):
                 raise
-            try:
-                body = resp.json()
-            except ValueError:
-                raise exc from None
-            detail = (body.get("detail") or body.get("error")) if isinstance(body, dict) else None
-            if not isinstance(detail, str) or not detail.strip():
+            detail = _extract_error_detail(resp)
+            if not detail:
                 raise
             raise httpx.HTTPStatusError(
-                f"{exc}\nLens: {detail[:1000]}", request=exc.request, response=exc.response
+                f"{exc}\nLens: {detail}", request=exc.request, response=exc.response
             ) from exc
         try:
             return resp.json()
@@ -482,8 +558,14 @@ async def get_schema(ctx: Context) -> str:
     - Time bounds are mandatory for any search
     - Never compute a percentile from raw span rows — use aggregate_spans/aggregate_calls
     """
+    lc = getattr(getattr(ctx, "request_context", None), "lifespan_context", None)
+    if isinstance(lc, dict) and "_schema" in lc:
+        return lc["_schema"]
     data = await _get(ctx, "/schema")
-    return data.get("schema", "") + _CLIENT_NOTES
+    schema_text = data.get("schema", "") + _CLIENT_NOTES
+    if isinstance(lc, dict):
+        lc["_schema"] = schema_text
+    return schema_text
 
 
 # ── Per-call investigation (fast, indexed by call_id) ──────────────────
@@ -554,7 +636,18 @@ async def get_call_details(
     params = {}
     if not (include_config or "config" in wanted):
         params["include_config"] = "false"
-    data = await _get(ctx, f"/call/{call_sid}/details", params=params or None)
+    try:
+        data = await _get(ctx, f"/call/{call_sid}/details", params=params or None)
+    except httpx.HTTPStatusError as e:
+        if e.response.status_code == 404:
+            return _out(
+                {
+                    "found": False,
+                    "call_id": call_sid,
+                    "reason": "Call not found, or past retention",
+                }
+            )
+        raise
     if "recording" in data:
         data["recording"] = {"exists": (data["recording"] or {}).get("exists", False)}
 
@@ -706,7 +799,7 @@ async def get_call_spans(
         call_sid: The call SID.
         node: Filter by node PREFIX (e.g. "llm" matches all LLM spans; "stt" matches all STT spans). Always use this for targeted lookups.
         phase: Filter by phase (e.g. "error", "ttfb", "complete"). Useful for quick error checks.
-        limit: Rows per page (default 500, which is also the server maximum).
+        limit: Rows per page (default 500, max 500 per page).
         offset: Row offset, for paging past the first 500.
         event_name: Exact event name (e.g. "llm.usage"). The cheapest way to read one event type — the server filters, so only those rows cost tokens.
         fields: Comma-separated keys to keep per row (e.g. "turn_number,value_ms,metadata.prompt_tokens"). "metadata.<key>" picks one metadata key, flattened. Empty = whole rows. For many calls use export_spans instead.
@@ -740,7 +833,12 @@ async def get_call_spans(
 
 
 async def _fetch_all_spans(
-    ctx: Context, call_sid: str, node: str = "", phase: str = "", event_name: str = ""
+    ctx: Context,
+    call_sid: str,
+    node: str = "",
+    phase: str = "",
+    event_name: str = "",
+    start_ms: int | None = None,
 ) -> tuple[list[dict], bool]:
     """Fetch a call's spans to exhaustion. Returns (spans, complete).
 
@@ -755,6 +853,8 @@ async def _fetch_all_spans(
         base["phase"] = phase
     if event_name:
         base["event_name"] = event_name
+    if start_ms is not None:
+        base["start_ms"] = start_ms
 
     spans: list[dict] = []
     offset = 0
@@ -772,16 +872,19 @@ async def _fetch_all_spans(
 
 
 async def _get_capped(ctx: Context, path: str, params: dict, kind: str, fallback: int) -> dict:
-    """GET with params["limit"] at the current cap for `kind`. A backend that predates
-    squadrun/lens#98 rejects the larger limit with 422: drop to `fallback` for the rest of the
-    process and retry once, so the tools work before and after that deploy."""
+    """GET with params["limit"] at the current cap for `kind`. An older backend rejects the
+    larger limit with 422: adopt the advertised `ctx.le` cap (or `fallback`) for the rest of
+    the process and retry once, so the tools work before and after backend deploys."""
     try:
         return await _get(ctx, path, params=params)
     except httpx.HTTPStatusError as e:
-        if e.response.status_code != 422 or params.get("limit", 0) <= fallback:
+        requested = params.get("limit", 0)
+        if e.response.status_code != 422 or requested <= fallback:
             raise
-        _page_caps[kind] = fallback
-        return await _get(ctx, path, params={**params, "limit": fallback})
+        advertised = _extract_422_limit_cap(e.response)
+        next_cap = advertised if (advertised is not None and fallback <= advertised < requested) else fallback
+        _page_caps[kind] = next_cap
+        return await _get(ctx, path, params={**params, "limit": next_cap})
 
 
 def _percentile(ordered: list[float], p: float) -> float:
@@ -1007,7 +1110,7 @@ async def aggregate_spans(
         call_sid: The call SID.
         node: Node prefix filter (e.g. "llm", "llm.<provider>", "tts."). Strongly recommended — mixing STT and LLM durations makes the percentiles meaningless.
         phase: Phase filter ("ttfb", "complete", "error", "connect").
-        event_name: Exact event_name filter (e.g. "llm.usage"), applied client-side after fetching.
+        event_name: Exact event_name filter (e.g. "llm.usage"), filtered server-side with client-side fallback for older backends.
         group_by: One of "node", "phase", "event_name", "turn", or "turn_bucket:N" (e.g. "turn_bucket:10" bins every 10 bot utterances). Empty for a single overall result.
         percentiles: Comma-separated percentiles (default "50,90,99").
         metric: What to measure — "value_ms" (span duration, default) or "metadata:<key>" to measure a numeric metadata field such as "metadata:prompt_tokens".
@@ -1017,7 +1120,9 @@ async def aggregate_spans(
     _grouper(group_by)  # validate before spending requests
     _parse_metric(metric)
 
-    spans, complete = await _fetch_all_spans(ctx, call_sid, node=node, phase=phase)
+    spans, complete = await _fetch_all_spans(
+        ctx, call_sid, node=node, phase=phase, event_name=event_name
+    )
     if event_name:
         spans = [s for s in spans if s.get("event_name") == event_name]
 
@@ -1088,7 +1193,7 @@ async def aggregate_calls(
     Args:
         node: Node prefix to measure (e.g. "llm", "stt.<provider>", "tts"). Required — an unfiltered cohort percentile mixes unrelated operations and means nothing.
         phase: Phase filter ("ttfb", "complete", "error").
-        event_name: Exact event_name filter (e.g. "llm.usage"), applied client-side after fetching.
+        event_name: Exact event_name filter (e.g. "llm.usage"), filtered server-side with client-side fallback for older backends.
         metric: What to measure — "value_ms" (span duration, default) or "metadata:<key>" (e.g. "metadata:prompt_tokens").
         campaign_id: Restrict to a campaign.
         voice_mission_id: Restrict to a voice mission.
@@ -1122,7 +1227,11 @@ async def aggregate_calls(
         pcts = sorted(set(pcts) | {p})
         sort_key = f"p{_p_label(p)}{suffix}"
 
-    params: dict = {"limit": min(max(max_calls, 1), 50)}
+    params: dict = {
+        "limit": min(max(max_calls, 1), 50),
+        "include_total": "false",
+        "include_ee": "false",
+    }
     for key, val in (
         ("campaign_id", campaign_id),
         ("voice_mission_id", voice_mission_id),
@@ -1159,17 +1268,28 @@ async def aggregate_calls(
         )
 
     sem = asyncio.Semaphore(_COHORT_CONCURRENCY)
+    done_count = 0
+    total_calls = len(calls)
 
     async def measure(call: dict) -> dict:
+        nonlocal done_count
         sid = call.get("call_id")
         if not sid:
+            done_count += 1
+            await _report_progress(ctx, done_count, total_calls)
             return {"call_id": None, "error": "listing row had no call_id"}
+        start_ms = _iso_to_ms(call.get("start_time"))
         async with sem:
             try:
-                spans, complete = await _fetch_all_spans(ctx, sid, node=node, phase=phase)
+                spans, complete = await _fetch_all_spans(
+                    ctx, sid, node=node, phase=phase, event_name=event_name, start_ms=start_ms
+                )
             except Exception as e:
                 # Isolate per call: one failure must not void the whole cohort.
                 return {"call_id": sid, "error": f"{type(e).__name__}: {e}"}
+            finally:
+                done_count += 1
+                await _report_progress(ctx, done_count, total_calls)
         if event_name:
             spans = [s for s in spans if s.get("event_name") == event_name]
         values = [v for s in spans if (v := _metric_value(s, metric_key)) is not None]
@@ -1209,7 +1329,7 @@ async def aggregate_calls(
             "node": node,
             "phase": phase or None,
             "event_name": event_name or None,
-            **{k: v for k, v in params.items() if k != "limit"},
+            **{k: v for k, v in params.items() if k not in ("limit", "include_total", "include_ee")},
         },
         "calls_scanned": len(calls),
         "calls_with_spans": len(measured),
@@ -1269,14 +1389,17 @@ async def get_call_trace_logs(
         limit: Max log lines (default 50, max 5000).
     """
     call_sid = _sanitize_sid(call_sid)
-    params: dict = {"limit": min(limit, 5000)}
+    params: dict = {"limit": min(limit, 5000), "include_total": "false"}
     if search:
         params["search"] = search
     if logger_name:
         params["logger_name"] = logger_name
     if level:
         params["level"] = level
-    return _out(await _get(ctx, f"/call/{call_sid}/traces", params=params))
+    data = await _get(ctx, f"/call/{call_sid}/traces", params=params)
+    if data.get("total") is None and "total" in data:
+        data = {k: v for k, v in data.items() if k != "total"}
+    return _out(data)
 
 
 @mcp.tool(annotations=READ_ONLY)
@@ -1325,7 +1448,18 @@ async def get_lead_details(call_sid: str, ctx: Context) -> dict[str, Any]:
         call_sid: The call SID.
     """
     call_sid = _sanitize_sid(call_sid)
-    return _out(await _get(ctx, f"/call/{call_sid}/lead-details"))
+    try:
+        return _out(await _get(ctx, f"/call/{call_sid}/lead-details"))
+    except httpx.HTTPStatusError as e:
+        if e.response.status_code == 404:
+            return _out(
+                {
+                    "found": False,
+                    "call_id": call_sid,
+                    "reason": "No lead details for this call",
+                }
+            )
+        raise
 
 
 # ── Trace log download (for multi-grep in Claude Code) ─────────────────
@@ -1347,13 +1481,18 @@ async def _download_logs(
     await _ensure_auth(ctx)
 
     sem = asyncio.Semaphore(10)
+    done_count = 0
+    total_sids = len(sids)
 
     async def _download_one(sid: str) -> str:
+        nonlocal done_count
         filepath = os.path.join(scratchpad, f"{sid}_{file_suffix}.log")
 
         if os.path.exists(filepath) and os.path.getsize(filepath) > 0:
             with open(filepath) as f:
                 line_count = sum(1 for _ in f)
+            done_count += 1
+            await _report_progress(ctx, done_count, total_sids)
             return f"{sid}: already downloaded ({line_count} lines) -> {filepath}"
 
         total_lines = 0
@@ -1369,7 +1508,11 @@ async def _download_logs(
                         data = await _get(
                             ctx,
                             f"/call/{sid}/{endpoint}",
-                            params={"limit": batch_size, "offset": offset},
+                            params={
+                                "limit": batch_size,
+                                "offset": offset,
+                                "include_total": "false",
+                            },
                         )
                         traces = data.get("traces", [])
                         if not traces:
@@ -1381,7 +1524,7 @@ async def _download_logs(
                             msg = row.get("message", "").replace("\n", "\\n")
                             f.write(f"{ts} {lvl.upper():7s} [{logger}] {msg}\n")
                             total_lines += 1
-                        if len(traces) < batch_size:
+                        if data.get("has_more") is False or len(traces) < batch_size:
                             break
                         offset += batch_size
                 os.rename(filepath + ".tmp", filepath)
@@ -1391,6 +1534,9 @@ async def _download_logs(
                 if os.path.exists(p):
                     os.remove(p)
             return f"{sid}: FAILED ({e})"
+        finally:
+            done_count += 1
+            await _report_progress(ctx, done_count, total_sids)
 
     results = await asyncio.gather(*[_download_one(sid) for sid in sids])
 
@@ -1416,14 +1562,8 @@ async def download_entity_logs(call_sids: str, ctx: Context) -> str:
     extraction prompt. Calls with no extraction run produce an empty file (0 lines).
 
     Same workflow as download_trace_logs: call ONCE with all SIDs, then grep the
-    local files with Bash — each grep is free.
-
-    Example greps after download:
-        grep -i "entity extraction prompt" /path/to/file.log   # the rendered prompt
-        grep -i "model" /path/to/file.log                      # which model/provider ran
-        grep -i "fallback" /path/to/file.log                   # model routing / fallbacks
-        grep -i "outcome\\|answers" /path/to/file.log            # extracted entities
-        grep -i "error\\|timeout\\|failed" /path/to/file.log      # failures
+    local files with Bash (e.g. "entity extraction prompt", "model", "fallback",
+    "outcome", "error|timeout|failed").
 
     For just the prompt, prefer get_entity_prompt — it returns it parsed.
 
@@ -1447,18 +1587,8 @@ async def download_trace_logs(call_sids: str, ctx: Context) -> str:
     When investigating multiple calls, pass ALL call SIDs at once to download
     them all upfront. Do not download one and query the API for the rest.
 
-    Workflow:
-    1. Call this tool ONCE with all call_sids you need (comma-separated)
-    2. grep the local files with Bash — file paths are in the response
-    3. Run as many greps as needed — each is free (no API calls, no tokens)
-
-    Example grep commands after download:
-        grep -i "vad" /path/to/file.log              # VAD events
-        grep -i "stt" /path/to/file.log                 # STT events
-        grep -i "aggregation" /path/to/file.log       # turn aggregation
-        grep "03:49:3" /path/to/file.log              # filter by timestamp
-        grep -i "error\\|timeout" /path/to/file.log    # errors
-        grep -c "reconnect" /path/to/file.log            # count matches
+    Workflow: call ONCE with all SIDs (comma-separated), then grep the local files
+    with Bash (e.g. "vad", "stt", "aggregation", "error|timeout", "reconnect").
 
     Args:
         call_sids: One or more call SIDs, comma-separated (e.g. "abc123" or "abc123,def456,ghi789").
@@ -1613,16 +1743,24 @@ def _jsonl_line(row: dict) -> str:
     return json.dumps(row, separators=(",", ":"), ensure_ascii=False, default=str) + "\n"
 
 
-async def _per_call(sids: list[str], work) -> list[tuple[str, Any, str | None]]:
+async def _per_call(
+    sids: list[str], work, ctx: Context | None = None
+) -> list[tuple[str, Any, str | None]]:
     """Run work(sid) for every SID, four at a time. One failing call is reported, not raised."""
     sem = asyncio.Semaphore(_EXPORT_CONCURRENCY)
+    done_count = 0
+    total_sids = len(sids)
 
     async def one(sid: str):
+        nonlocal done_count
         async with sem:
             try:
                 return sid, await work(sid), None
             except Exception as e:
                 return sid, None, f"{type(e).__name__}: {e}"
+            finally:
+                done_count += 1
+                await _report_progress(ctx, done_count, total_sids)
 
     return await asyncio.gather(*[one(s) for s in sids])
 
@@ -1706,7 +1844,7 @@ async def _export_spans_core(
                 return len(spans), complete
 
             n_rows, ok, failed, truncated = 0, 0, [], []
-            for sid, res, err in await _per_call(sids, work):
+            for sid, res, err in await _per_call(sids, work, ctx=ctx):
                 if err:
                     failed.append({"call_id": sid, "error": err})
                     continue
@@ -2003,24 +2141,27 @@ async def _export_turns_core(
     path = _export_path(out_name, "turn_latency", "csv")
     await _ensure_auth(ctx)
 
+    req_sem = asyncio.Semaphore(_COHORT_CONCURRENCY)
+
     async def work(sid: str):
-        parts, complete = [], True
-        for node, phase in (
-            ("llm", "ttfb"),
-            ("tts", ""),
-            ("pipeline.bot_reaction_time", ""),
-            ("tool", ""),
-        ):
-            spans, ok = await _fetch_all_spans(ctx, sid, node=node, phase=phase)
-            parts.append(spans)
-            complete = complete and ok
-        llm, tts, react, tool = parts
+        async def fetch_leg(node: str, phase: str):
+            async with req_sem:
+                return await _fetch_all_spans(ctx, sid, node=node, phase=phase)
+
+        results = await asyncio.gather(
+            fetch_leg("llm", "ttfb"),
+            fetch_leg("tts", ""),
+            fetch_leg("pipeline.bot_reaction_time", ""),
+            fetch_leg("tool", ""),
+        )
+        (llm, ok_llm), (tts, ok_tts), (react, ok_react), (tool, ok_tool) = results
+        complete = ok_llm and ok_tts and ok_react and ok_tool
         return _turn_rows(sid, llm, tts, react, tool, max_turn), llm, complete
 
     rows: list[dict] = []
     ok, failed, truncated = 0, [], []
     served: dict[str, set[str]] = {}
-    for sid, res, err in await _per_call(sids, work):
+    for sid, res, err in await _per_call(sids, work, ctx=ctx):
         if err:
             failed.append({"call_id": sid, "error": err})
             continue
@@ -2113,15 +2254,13 @@ async def download_prompts(call_sids: str, ctx: Context) -> str:
     if not sids:
         raise ValueError("No call SIDs provided")
 
-    results: list[str] = []
-    for sid in sids:
-        try:
-            agent = await _get_or_none(ctx, f"/call/{sid}/prompt")
-            entity = await _get_or_none(ctx, f"/call/{sid}/entity-prompt")
-        except Exception as e:
-            results.append(f"{sid}: FAILED ({type(e).__name__}: {e})")
-            continue
+    await _ensure_auth(ctx)
 
+    async def work(sid: str) -> str:
+        agent, entity = await asyncio.gather(
+            _get_or_none(ctx, f"/call/{sid}/prompt"),
+            _get_or_none(ctx, f"/call/{sid}/entity-prompt"),
+        )
         written: list[str] = []
         if agent and agent.get("prompt_text"):
             p = os.path.join(scratchpad, f"{sid}_agent_prompt.txt")
@@ -2142,7 +2281,14 @@ async def download_prompts(call_sids: str, ctx: Context) -> str:
         else:
             written.append("    entity prompt NOT FOUND (no extraction run, or older than 7d)")
 
-        results.append(f"{sid}:\n" + "\n".join(written))
+        return f"{sid}:\n" + "\n".join(written)
+
+    results: list[str] = []
+    for sid, line, err in await _per_call(sids, work, ctx=ctx):
+        if err:
+            results.append(f"{sid}: FAILED ({err})")
+        else:
+            results.append(line)
 
     return (
         "Downloaded prompts:\n" + "\n".join(results) + "\n\n"
@@ -2415,6 +2561,8 @@ async def list_calls(
         "prompt_reference_id": prompt_reference_id,
     }
     window = (min(time_range_minutes, 10080), start_time_from, start_time_to)
+    if wanted and not (set(wanted) & _EE_FIELDS):
+        params["include_ee"] = "false"
     if min_turns <= 0 and min_duration_ms <= 0:
         data = await _get(ctx, "/calls", params=params)
         if wanted:
@@ -2440,6 +2588,7 @@ async def list_calls(
         params["min_turns"] = min_turns
     if min_duration_ms > 0:
         params["min_duration_ms"] = min_duration_ms
+    params["include_total"] = "false"
     server_filtered = False
     matched: list[dict] = []
     seen: set[str] = set()
@@ -2468,7 +2617,7 @@ async def list_calls(
                 r.get("duration_ms") or 0
             ) >= min_duration_ms:
                 matched.append(r)
-        if len(rows) < page_size:
+        if data.get("has_more") is False or len(rows) < page_size:
             complete = True
             break
         if len(matched) >= keep:

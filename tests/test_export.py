@@ -177,7 +177,7 @@ def export(**kw):
 def test_export_spans_reads_each_call_in_one_request_and_writes_csv_0600():
     fake = FakeLens(spans={"c1": usage_spans(1200), "c2": usage_spans(3)})
     out = export(fake=fake, call_sids="c1,c2", event_name="llm.usage", out_name="a")
-    assert [p["limit"] for _, p in fake.requests] == [5000, 5000]
+    assert [p["limit"] for _, p in fake.requests] == [2000, 2000]
     assert out["rows"] == 1203 and out["calls_ok"] == 2 and out["calls_failed"] == []
     assert out["calls_truncated"] == [] and out["path"] == os.path.join(SCRATCH, "a.csv")
     assert stat.S_IMODE(os.stat(out["path"]).st_mode) == 0o600
@@ -387,7 +387,7 @@ def test_old_backend_spans_fall_back_to_500_and_page():
     try:
         out = export(fake=fake, call_sids="c1", out_name="old_spans")
         limits = [p["limit"] for path, p in fake.requests if "/spans" in path]
-        assert limits[0] == 5000 and set(limits[1:]) == {500}  # one 422, then 500-row pages
+        assert limits[0] == 2000 and set(limits[1:]) == {500}  # one 422, then 500-row pages
         assert out["rows"] == 1200 and out["calls_truncated"] == [] and out["calls_ok"] == 1
         assert server._page_caps["spans"] == 500  # remembered for the rest of the process
     finally:
