@@ -98,6 +98,19 @@ def _window_minutes(time_range_minutes: int, time_from: str, time_to: str) -> fl
     return None  # no explicit window → fail the cap closed (the request carries no time bound, so the guard must not treat it as a safe 60 min)
 
 
+def _parse_iso_timestamp_ms(iso_timestamp: str | None) -> int | None:
+    """Convert an ISO8601 timestamp (naive assumed UTC) to epoch ms, or None if unparseable."""
+    if not iso_timestamp or not isinstance(iso_timestamp, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(iso_timestamp)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=UTC)
+        return int(parsed.timestamp() * 1000)
+    except ValueError:
+        return None
+
+
 _CALL_SID_PATTERN = re.compile(r"^[a-zA-Z0-9\-]+$")
 
 
@@ -317,69 +330,14 @@ def _out(data: dict | list) -> dict[str, Any]:
 
 
 async def _report_progress(
-    ctx: Context | None, progress: float, total: float | None = None
+    ctx: Context | None, completed: float, total: float | None = None
 ) -> None:
     """Emit an MCP progress notification when supported by the client context; no-op otherwise."""
-    fn = getattr(ctx, "report_progress", None)
-    if fn is None:
+    report_progress = getattr(ctx, "report_progress", None)
+    if report_progress is None:
         return
     with suppress(Exception):
-        await fn(progress, total)
-
-
-def _iso_to_ms(value: str | None) -> int | None:
-    """Convert an ISO8601 timestamp (naive assumed UTC) to epoch ms, or None if unparseable."""
-    if not value or not isinstance(value, str):
-        return None
-    try:
-        dt = datetime.fromisoformat(value)
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=UTC)
-        return int(dt.timestamp() * 1000)
-    except ValueError:
-        return None
-
-
-def _extract_error_detail(resp: httpx.Response) -> str | None:
-    """Pull a human-readable detail/error string from a JSON 4xx response body."""
-    try:
-        body = resp.json()
-    except ValueError:
-        return None
-    if not isinstance(body, dict):
-        return None
-    detail = body.get("detail") or body.get("error")
-    if isinstance(detail, str) and detail.strip():
-        return detail.strip()[:1000]
-    if isinstance(detail, list) and detail:
-        return json.dumps(detail, separators=(",", ":"), ensure_ascii=False)[:1000]
-    return None
-
-
-def _extract_422_limit_cap(resp: httpx.Response) -> tuple[bool, int | None]:
-    """Inspect a 422 response body for a FastAPI/Pydantic validation error on `limit`.
-
-    Returns `(is_limit_error, advertised_le)`. When the body is not a structured FastAPI
-    detail list (e.g. a bare 422), treats it as a possible limit error with no advertised cap.
-    """
-    try:
-        body = resp.json()
-    except ValueError:
-        return True, None
-    detail = body.get("detail") if isinstance(body, dict) else None
-    if not isinstance(detail, list) or not detail:
-        return True, None
-    saw_limit = False
-    for item in detail:
-        if not isinstance(item, dict):
-            continue
-        loc = item.get("loc")
-        if isinstance(loc, list) and loc and loc[-1] == "limit":
-            saw_limit = True
-            ctx_obj = item.get("ctx")
-            if isinstance(ctx_obj, dict) and isinstance(ctx_obj.get("le"), int):
-                return True, ctx_obj["le"]
-    return saw_limit, None
+        await report_progress(completed, total)
 
 
 async def _ensure_auth(ctx: Context) -> None:
@@ -430,21 +388,7 @@ async def _get(ctx: Context, path: str, params: dict | None = None) -> dict:
             continue
 
         if resp.status_code == 401:
-            rejected = resp.request.headers.get("Authorization", "")
-            rejected_token = (
-                rejected.removeprefix("Bearer ") if rejected.startswith("Bearer ") else None
-            )
-            fresh = _load_cached_token()
-            if fresh and fresh != rejected_token and _is_token_valid(fresh):
-                # User re-ran `lens-mcp auth` in another shell — adopt the new token without wiping it.
-                _set_auth(client, {"Authorization": f"Bearer {fresh}"})
-            else:
-                if rejected_token is None or fresh == rejected_token:
-                    _clear_cached_token()
-                lc = ctx.request_context.lifespan_context
-                lc["authenticated"] = False
-                _set_auth(client, await _authenticate(client))
-                lc["authenticated"] = True
+            await _refresh_auth_after_401(ctx, client, resp)
             resp = await client.get(url, params=params)
 
         if resp.status_code == 503:
@@ -489,6 +433,42 @@ async def _get(ctx: Context, path: str, params: dict | None = None) -> dict:
             ) from e
 
     raise RuntimeError(f"GET {path} exhausted retries")
+
+
+async def _refresh_auth_after_401(
+    ctx: Context, client: httpx.AsyncClient, rejected_response: httpx.Response
+) -> None:
+    """Adopt a newer cached token if the user re-authed elsewhere; otherwise clear and re-auth."""
+    rejected_header = rejected_response.request.headers.get("Authorization", "")
+    rejected_token = (
+        rejected_header.removeprefix("Bearer ") if rejected_header.startswith("Bearer ") else None
+    )
+    cached_token = _load_cached_token()
+    if cached_token and cached_token != rejected_token and _is_token_valid(cached_token):
+        _set_auth(client, {"Authorization": f"Bearer {cached_token}"})
+        return
+    if rejected_token is None or cached_token == rejected_token:
+        _clear_cached_token()
+    lifespan_state = ctx.request_context.lifespan_context
+    lifespan_state["authenticated"] = False
+    _set_auth(client, await _authenticate(client))
+    lifespan_state["authenticated"] = True
+
+
+def _extract_error_detail(response: httpx.Response) -> str | None:
+    """Pull a human-readable detail/error string from a JSON 4xx response body."""
+    try:
+        body = response.json()
+    except ValueError:
+        return None
+    if not isinstance(body, dict):
+        return None
+    detail = body.get("detail") or body.get("error")
+    if isinstance(detail, str) and detail.strip():
+        return detail.strip()[:1000]
+    if isinstance(detail, list) and detail:
+        return json.dumps(detail, separators=(",", ":"), ensure_ascii=False)[:1000]
+    return None
 
 
 # ── Schema reference ───────────────────────────────────────────────────
@@ -567,16 +547,16 @@ async def get_schema(ctx: Context) -> str:
     - Time bounds are mandatory for any search
     - Never compute a percentile from raw span rows — use aggregate_spans/aggregate_calls
     """
-    lc = getattr(getattr(ctx, "request_context", None), "lifespan_context", None)
+    lifespan_state = getattr(getattr(ctx, "request_context", None), "lifespan_context", None)
     now = time.monotonic()
-    if isinstance(lc, dict) and "_schema" in lc:
-        cached_at, cached_text = lc["_schema"]
+    if isinstance(lifespan_state, dict) and "_schema" in lifespan_state:
+        cached_at, cached_text = lifespan_state["_schema"]
         if now - cached_at < _SCHEMA_TTL_S:
             return cached_text
     data = await _get(ctx, "/schema")
     schema_text = data.get("schema", "") + _CLIENT_NOTES
-    if isinstance(lc, dict):
-        lc["_schema"] = (now, schema_text)
+    if isinstance(lifespan_state, dict):
+        lifespan_state["_schema"] = (now, schema_text)
     return schema_text
 
 
@@ -889,21 +869,47 @@ async def _get_capped(ctx: Context, path: str, params: dict, kind: str, fallback
     the process and retry once, so the tools work before and after backend deploys."""
     try:
         return await _get(ctx, path, params=params)
-    except httpx.HTTPStatusError as e:
-        requested = params.get("limit", 0)
-        if e.response.status_code != 422:
+    except httpx.HTTPStatusError as error:
+        if error.response.status_code != 422:
             raise
-        is_limit_err, advertised = _extract_422_limit_cap(e.response)
-        if not is_limit_err:
+        is_limit_error, advertised_limit = _parse_limit_validation_error(error.response)
+        if not is_limit_error:
             raise
-        if advertised is not None and 0 < advertised < requested:
-            next_cap = advertised
-        elif requested > fallback:
-            next_cap = fallback
+        requested_limit = params.get("limit", 0)
+        if advertised_limit is not None and 0 < advertised_limit < requested_limit:
+            lowered_limit = advertised_limit
+        elif requested_limit > fallback:
+            lowered_limit = fallback
         else:
             raise
-        _page_caps[kind] = next_cap
-        return await _get(ctx, path, params={**params, "limit": next_cap})
+        _page_caps[kind] = lowered_limit
+        return await _get(ctx, path, params={**params, "limit": lowered_limit})
+
+
+def _parse_limit_validation_error(response: httpx.Response) -> tuple[bool, int | None]:
+    """Inspect a 422 response body for a FastAPI/Pydantic validation error on `limit`.
+
+    Returns `(is_limit_error, advertised_limit)`. When the body is not a structured FastAPI
+    detail list (e.g. a bare 422), treats it as a possible limit error with no advertised cap.
+    """
+    try:
+        body = response.json()
+    except ValueError:
+        return True, None
+    detail = body.get("detail") if isinstance(body, dict) else None
+    if not isinstance(detail, list) or not detail:
+        return True, None
+    is_limit_error = False
+    for item in detail:
+        if not isinstance(item, dict):
+            continue
+        location = item.get("loc")
+        if isinstance(location, list) and location and location[-1] == "limit":
+            is_limit_error = True
+            constraint = item.get("ctx")
+            if isinstance(constraint, dict) and isinstance(constraint.get("le"), int):
+                return True, constraint["le"]
+    return is_limit_error, None
 
 
 def _percentile(ordered: list[float], p: float) -> float:
@@ -1287,17 +1293,17 @@ async def aggregate_calls(
         )
 
     sem = asyncio.Semaphore(_COHORT_CONCURRENCY)
-    done_count = 0
+    completed_calls = 0
     total_calls = len(calls)
 
     async def measure(call: dict) -> dict:
-        nonlocal done_count
+        nonlocal completed_calls
         sid = call.get("call_id")
         if not sid:
-            done_count += 1
-            await _report_progress(ctx, done_count, total_calls)
+            completed_calls += 1
+            await _report_progress(ctx, completed_calls, total_calls)
             return {"call_id": None, "error": "listing row had no call_id"}
-        start_ms = _iso_to_ms(call.get("start_time"))
+        start_ms = _parse_iso_timestamp_ms(call.get("start_time"))
         try:
             async with sem:
                 spans, complete = await _fetch_all_spans(
@@ -1307,8 +1313,8 @@ async def aggregate_calls(
             # Isolate per call: one failure must not void the whole cohort.
             return {"call_id": sid, "error": f"{type(e).__name__}: {e}"}
         finally:
-            done_count += 1
-            await _report_progress(ctx, done_count, total_calls)
+            completed_calls += 1
+            await _report_progress(ctx, completed_calls, total_calls)
         if event_name:
             spans = [s for s in spans if s.get("event_name") == event_name]
         values = [v for s in spans if (v := _metric_value(s, metric_key)) is not None]
@@ -1502,18 +1508,18 @@ async def _download_logs(
     await _ensure_auth(ctx)
 
     sem = asyncio.Semaphore(10)
-    done_count = 0
-    total_sids = len(sids)
+    completed_calls = 0
+    total_calls = len(sids)
 
     async def _download_one(sid: str) -> str:
-        nonlocal done_count
+        nonlocal completed_calls
         filepath = os.path.join(scratchpad, f"{sid}_{file_suffix}.log")
 
         if os.path.exists(filepath) and os.path.getsize(filepath) > 0:
             with open(filepath) as f:
                 line_count = sum(1 for _ in f)
-            done_count += 1
-            await _report_progress(ctx, done_count, total_sids)
+            completed_calls += 1
+            await _report_progress(ctx, completed_calls, total_calls)
             return f"{sid}: already downloaded ({line_count} lines) -> {filepath}"
 
         total_lines = 0
@@ -1556,8 +1562,8 @@ async def _download_logs(
                     os.remove(p)
             return f"{sid}: FAILED ({e})"
         finally:
-            done_count += 1
-            await _report_progress(ctx, done_count, total_sids)
+            completed_calls += 1
+            await _report_progress(ctx, completed_calls, total_calls)
 
     results = await asyncio.gather(*[_download_one(sid) for sid in sids])
 
@@ -1769,21 +1775,21 @@ async def _per_call(
 ) -> list[tuple[str, Any, str | None]]:
     """Run work(sid) for every SID, four at a time. One failing call is reported, not raised."""
     sem = asyncio.Semaphore(_EXPORT_CONCURRENCY)
-    done_count = 0
-    total_sids = len(sids)
+    completed_calls = 0
+    total_calls = len(sids)
 
-    async def one(sid: str):
-        nonlocal done_count
+    async def run_call(sid: str):
+        nonlocal completed_calls
         try:
             async with sem:
                 return sid, await work(sid), None
         except Exception as e:
             return sid, None, f"{type(e).__name__}: {e}"
         finally:
-            done_count += 1
-            await _report_progress(ctx, done_count, total_sids)
+            completed_calls += 1
+            await _report_progress(ctx, completed_calls, total_calls)
 
-    return await asyncio.gather(*[one(s) for s in sids])
+    return await asyncio.gather(*[run_call(sid) for sid in sids])
 
 
 _MAX_SHORT_TEXT = 64
@@ -2162,18 +2168,18 @@ async def _export_turns_core(
     path = _export_path(out_name, "turn_latency", "csv")
     await _ensure_auth(ctx)
 
-    req_sem = asyncio.Semaphore(_COHORT_CONCURRENCY)
+    request_semaphore = asyncio.Semaphore(_COHORT_CONCURRENCY)
 
-    async def work(sid: str):
-        async def fetch_leg(node: str, phase: str):
-            async with req_sem:
+    async def export_call_turns(sid: str):
+        async def fetch_span_leg(node: str, phase: str):
+            async with request_semaphore:
                 return await _fetch_all_spans(ctx, sid, node=node, phase=phase)
 
         results = await asyncio.gather(
-            fetch_leg("llm", "ttfb"),
-            fetch_leg("tts", ""),
-            fetch_leg("pipeline.bot_reaction_time", ""),
-            fetch_leg("tool", ""),
+            fetch_span_leg("llm", "ttfb"),
+            fetch_span_leg("tts", ""),
+            fetch_span_leg("pipeline.bot_reaction_time", ""),
+            fetch_span_leg("tool", ""),
         )
         (llm, ok_llm), (tts, ok_tts), (react, ok_react), (tool, ok_tool) = results
         complete = ok_llm and ok_tts and ok_react and ok_tool
@@ -2182,7 +2188,7 @@ async def _export_turns_core(
     rows: list[dict] = []
     ok, failed, truncated = 0, [], []
     served: dict[str, set[str]] = {}
-    for sid, res, err in await _per_call(sids, work, ctx=ctx):
+    for sid, res, err in await _per_call(sids, export_call_turns, ctx=ctx):
         if err:
             failed.append({"call_id": sid, "error": err})
             continue
@@ -2277,7 +2283,7 @@ async def download_prompts(call_sids: str, ctx: Context) -> str:
 
     await _ensure_auth(ctx)
 
-    async def work(sid: str) -> str:
+    async def download_call_prompts(sid: str) -> str:
         agent, entity = await asyncio.gather(
             _get_or_none(ctx, f"/call/{sid}/prompt"),
             _get_or_none(ctx, f"/call/{sid}/entity-prompt"),
@@ -2306,7 +2312,7 @@ async def download_prompts(call_sids: str, ctx: Context) -> str:
 
     results = [
         f"{sid}: FAILED ({err})" if err else line
-        for sid, line, err in await _per_call(sids, work, ctx=ctx)
+        for sid, line, err in await _per_call(sids, download_call_prompts, ctx=ctx)
     ]
 
     return (
