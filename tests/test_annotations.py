@@ -46,6 +46,14 @@ def test_nothing_is_destructive_and_everything_is_open_world():
         assert a.openWorldHint is True, f"{t.name} is not marked open-world"
 
 
+def test_discovery_footprint_stays_within_budget():
+    import json
+
+    total_chars = sum(len(json.dumps(t.model_dump())) for t in TOOLS)
+    # Guard against accidental docstring bloat creeping back into every client turn.
+    assert total_chars <= 65_000, f"discovery payload grew to {total_chars} chars"
+
+
 if __name__ == "__main__":
     failures = 0
     for name, fn in sorted(globals().items()):
