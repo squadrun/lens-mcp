@@ -112,6 +112,41 @@ class HttpErrorTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(requests), 2)
                 sleep.assert_awaited_once_with(0.5)
 
+    async def test_exhausted_retries_name_the_rate_limit_apart_from_capacity(self):
+        rate_detail = "Rate limit exceeded: 10 heavy requests/min for 'someone'. Slow down."
+        cases = (
+            (429, {"detail": rate_detail}, ("rate limit", rate_detail, "one at a time"), "shed"),
+            (429, ["no detail"], ("rate limit", "one at a time"), "shed"),
+            (503, {"detail": "Lens is at capacity"}, ("shedding load",), "rate limit"),
+        )
+        for status, body, expected, absent in cases:
+            with self.subTest(status=status, body=body):
+                requests = []
+
+                def respond(request, requests=requests, status=status, body=body):
+                    requests.append(request)
+                    return httpx.Response(status, json=body)
+
+                async with httpx.AsyncClient(
+                    base_url="http://localhost", transport=httpx.MockTransport(respond)
+                ) as client:
+                    ctx = SimpleNamespace(
+                        request_context=SimpleNamespace(
+                            lifespan_context={"client": client, "authenticated": True}
+                        )
+                    )
+                    with (
+                        patch.object(server.asyncio, "sleep", new_callable=AsyncMock),
+                        self.assertRaises(RuntimeError) as error,
+                    ):
+                        await server._get(ctx, "/search/count")
+
+                message = str(error.exception)
+                for text in expected:
+                    self.assertIn(text, message)
+                self.assertNotIn(absent, message)
+                self.assertEqual(len(requests), server._MAX_RETRIES + 1)
+
 
 if __name__ == "__main__":
     unittest.main()
