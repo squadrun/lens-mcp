@@ -332,7 +332,7 @@ def _iso_to_ms(value: str | None) -> int | None:
     if not value or not isinstance(value, str):
         return None
     try:
-        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        dt = datetime.fromisoformat(value)
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=UTC)
         return int(dt.timestamp() * 1000)
@@ -1298,17 +1298,17 @@ async def aggregate_calls(
             await _report_progress(ctx, done_count, total_calls)
             return {"call_id": None, "error": "listing row had no call_id"}
         start_ms = _iso_to_ms(call.get("start_time"))
-        async with sem:
-            try:
+        try:
+            async with sem:
                 spans, complete = await _fetch_all_spans(
                     ctx, sid, node=node, phase=phase, event_name=event_name, start_ms=start_ms
                 )
-            except Exception as e:
-                # Isolate per call: one failure must not void the whole cohort.
-                return {"call_id": sid, "error": f"{type(e).__name__}: {e}"}
-            finally:
-                done_count += 1
-                await _report_progress(ctx, done_count, total_calls)
+        except Exception as e:
+            # Isolate per call: one failure must not void the whole cohort.
+            return {"call_id": sid, "error": f"{type(e).__name__}: {e}"}
+        finally:
+            done_count += 1
+            await _report_progress(ctx, done_count, total_calls)
         if event_name:
             spans = [s for s in spans if s.get("event_name") == event_name]
         values = [v for s in spans if (v := _metric_value(s, metric_key)) is not None]
@@ -1418,8 +1418,8 @@ async def get_call_trace_logs(
     if level:
         params["level"] = level
     data = await _get(ctx, f"/call/{call_sid}/traces", params=params)
-    if data.get("total") is None and "total" in data:
-        data = {k: v for k, v in data.items() if k != "total"}
+    if data.get("total") is None:
+        data.pop("total", None)
     return _out(data)
 
 
@@ -1774,14 +1774,14 @@ async def _per_call(
 
     async def one(sid: str):
         nonlocal done_count
-        async with sem:
-            try:
+        try:
+            async with sem:
                 return sid, await work(sid), None
-            except Exception as e:
-                return sid, None, f"{type(e).__name__}: {e}"
-            finally:
-                done_count += 1
-                await _report_progress(ctx, done_count, total_sids)
+        except Exception as e:
+            return sid, None, f"{type(e).__name__}: {e}"
+        finally:
+            done_count += 1
+            await _report_progress(ctx, done_count, total_sids)
 
     return await asyncio.gather(*[one(s) for s in sids])
 
@@ -2304,12 +2304,10 @@ async def download_prompts(call_sids: str, ctx: Context) -> str:
 
         return f"{sid}:\n" + "\n".join(written)
 
-    results: list[str] = []
-    for sid, line, err in await _per_call(sids, work, ctx=ctx):
-        if err:
-            results.append(f"{sid}: FAILED ({err})")
-        else:
-            results.append(line)
+    results = [
+        f"{sid}: FAILED ({err})" if err else line
+        for sid, line, err in await _per_call(sids, work, ctx=ctx)
+    ]
 
     return (
         "Downloaded prompts:\n" + "\n".join(results) + "\n\n"
