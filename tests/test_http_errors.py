@@ -118,6 +118,7 @@ class HttpErrorTests(unittest.IsolatedAsyncioTestCase):
             (server.get_lead_details, "No lead details for this call"),
         ):
             with self.subTest(tool=fn.__name__):
+
                 def respond(request):
                     return httpx.Response(404, json={"detail": "Not found"})
 
@@ -148,6 +149,7 @@ class HttpErrorTests(unittest.IsolatedAsyncioTestCase):
             ),
         ):
             with self.subTest(status=status):
+
                 def respond(request, status=status, body=body):
                     return httpx.Response(status, json=body)
 
@@ -193,6 +195,119 @@ class HttpErrorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result, {"calls": []})
         self.assertEqual(seen_auth, ["Bearer stale-token", "Bearer fresh-token"])
         clear_mock.assert_not_called()
+
+    async def test_concurrent_401s_both_adopt_fresh_token_without_clearing_file(self):
+        import asyncio
+
+        gate = asyncio.Event()
+        first_seen = 0
+
+        async def respond(request):
+            nonlocal first_seen
+            if request.headers.get("Authorization") == "Bearer fresh-token":
+                return httpx.Response(200, json={"calls": []})
+            first_seen += 1
+            if first_seen == 2:
+                gate.set()
+            await gate.wait()
+            return httpx.Response(401, json={"detail": "Expired"})
+
+        async with httpx.AsyncClient(
+            base_url="http://localhost",
+            transport=httpx.MockTransport(respond),
+            headers={"Authorization": "Bearer stale-token"},
+        ) as client:
+            ctx = SimpleNamespace(
+                request_context=SimpleNamespace(
+                    lifespan_context={"client": client, "authenticated": True}
+                )
+            )
+            with (
+                patch.object(server, "_load_cached_token", return_value="fresh-token"),
+                patch.object(server, "_is_token_valid", return_value=True),
+                patch.object(server, "_clear_cached_token") as clear_mock,
+            ):
+                r1, r2 = await asyncio.gather(
+                    server._get(ctx, "/calls"),
+                    server._get(ctx, "/calls"),
+                )
+
+        self.assertEqual(r1, {"calls": []})
+        self.assertEqual(r2, {"calls": []})
+        clear_mock.assert_not_called()
+
+    async def test_get_capped_does_not_lower_cap_on_non_limit_422(self):
+        def respond(request):
+            return httpx.Response(
+                422,
+                json={"detail": [{"loc": ["query", "start_time_from"], "msg": "invalid"}]},
+            )
+
+        prev = server._page_caps["calls"]
+        server._page_caps["calls"] = 200
+        try:
+            async with httpx.AsyncClient(
+                base_url="http://localhost", transport=httpx.MockTransport(respond)
+            ) as client:
+                ctx = SimpleNamespace(
+                    request_context=SimpleNamespace(
+                        lifespan_context={"client": client, "authenticated": True}
+                    )
+                )
+                with self.assertRaises(httpx.HTTPStatusError):
+                    await server._get_capped(
+                        ctx, "/calls", {"limit": 200, "offset": 0}, "calls", 100
+                    )
+            self.assertEqual(server._page_caps["calls"], 200)
+        finally:
+            server._page_caps["calls"] = prev
+
+    async def test_list_calls_include_ee_and_download_has_more_and_progress(self):
+        import tempfile
+
+        requests = []
+        progress_events = []
+
+        async def fake_get(ctx, path, params=None):
+            requests.append((path, dict(params or {})))
+            if path == "/calls":
+                return {
+                    "calls": [{"call_id": "c1", "total_turns": 5, "duration_ms": 5000}],
+                    "has_more": False,
+                }
+            if path == "/call/c1/traces":
+                return {
+                    "traces": [
+                        {"timestamp_ms": 1, "level": "info", "logger_name": "x", "message": "hi"}
+                    ],
+                    "has_more": False,
+                }
+            return {}
+
+        async def record_progress(progress, total=None):
+            progress_events.append((progress, total))
+
+        ctx = SimpleNamespace(
+            request_context=SimpleNamespace(
+                lifespan_context={"client": None, "authenticated": True}
+            ),
+            report_progress=record_progress,
+        )
+        with (
+            patch.object(server, "_get", side_effect=fake_get),
+            tempfile.TemporaryDirectory() as tmpdir,
+            patch.dict(os.environ, {"CLAUDE_SCRATCHPAD_DIR": tmpdir}),
+        ):
+            await server.list_calls(ctx, fields="call_id,duration_ms")
+            self.assertEqual(requests[-1][1].get("include_ee"), "false")
+
+            await server.list_calls(ctx, fields="call_id,ee_status")
+            self.assertNotIn("include_ee", requests[-1][1])
+
+            await server.download_trace_logs("c1", ctx)
+            trace_req = next(p for path, p in requests if path == "/call/c1/traces")
+            self.assertEqual(trace_req.get("include_total"), "false")
+            self.assertEqual(progress_events, [(1, 1)])
 
     async def test_get_capped_adopts_advertised_422_limit_cap(self):
         seen_limits = []

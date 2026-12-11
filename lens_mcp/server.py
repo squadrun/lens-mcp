@@ -25,6 +25,7 @@ import re
 import secrets
 import sys
 import tempfile
+import time
 from collections.abc import Iterable
 from contextlib import asynccontextmanager, contextmanager, suppress
 from datetime import UTC, datetime, timedelta
@@ -67,7 +68,10 @@ _MAX_SPANS_PER_CALL = 10_000  # beyond any real call, bounds runaway paging
 _page_caps = {"spans": _SPAN_FETCH_SIZE, "calls": _CALLS_PAGE}
 _COHORT_CONCURRENCY = 8
 _EE_FIELDS = frozenset({"ee_status", "ee_model", "ee_fail_reason"})
-_KEEPALIVE_EXPIRY_S = 30.0  # >5s httpx default to reuse TLS across turns, <60s typical ALB idle timeout
+_KEEPALIVE_EXPIRY_S = (
+    30.0  # >5s httpx default to reuse TLS across turns, <60s typical ALB idle timeout
+)
+_SCHEMA_TTL_S = 3600.0  # matches backend hourly refresh of /schema's live-events section
 # A fleet-wide trace-log scan and a sort on a non-indexed span column both read/sort the whole
 # matched set. Safe over a short window; unbounded they pressure the box. Cap the window to 2h
 # unless a high-selectivity filter (campaign_id/agent_config_id/prompt_ref) narrows first.
@@ -312,7 +316,9 @@ def _out(data: dict | list) -> dict[str, Any]:
     )
 
 
-async def _report_progress(ctx: Context | None, progress: float, total: float | None = None) -> None:
+async def _report_progress(
+    ctx: Context | None, progress: float, total: float | None = None
+) -> None:
     """Emit an MCP progress notification when supported by the client context; no-op otherwise."""
     fn = getattr(ctx, "report_progress", None)
     if fn is None:
@@ -350,29 +356,30 @@ def _extract_error_detail(resp: httpx.Response) -> str | None:
     return None
 
 
-def _extract_422_limit_cap(resp: httpx.Response) -> int | None:
-    """Extract FastAPI/Pydantic's `ctx.le` cap from a 422 validation error on `limit`."""
+def _extract_422_limit_cap(resp: httpx.Response) -> tuple[bool, int | None]:
+    """Inspect a 422 response body for a FastAPI/Pydantic validation error on `limit`.
+
+    Returns `(is_limit_error, advertised_le)`. When the body is not a structured FastAPI
+    detail list (e.g. a bare 422), treats it as a possible limit error with no advertised cap.
+    """
     try:
         body = resp.json()
     except ValueError:
-        return None
+        return True, None
     detail = body.get("detail") if isinstance(body, dict) else None
-    if not isinstance(detail, list):
-        return None
+    if not isinstance(detail, list) or not detail:
+        return True, None
+    saw_limit = False
     for item in detail:
         if not isinstance(item, dict):
             continue
         loc = item.get("loc")
-        ctx_obj = item.get("ctx")
-        if (
-            isinstance(loc, list)
-            and loc
-            and loc[-1] == "limit"
-            and isinstance(ctx_obj, dict)
-            and isinstance(ctx_obj.get("le"), int)
-        ):
-            return ctx_obj["le"]
-    return None
+        if isinstance(loc, list) and loc and loc[-1] == "limit":
+            saw_limit = True
+            ctx_obj = item.get("ctx")
+            if isinstance(ctx_obj, dict) and isinstance(ctx_obj.get("le"), int):
+                return True, ctx_obj["le"]
+    return saw_limit, None
 
 
 async def _ensure_auth(ctx: Context) -> None:
@@ -423,8 +430,10 @@ async def _get(ctx: Context, path: str, params: dict | None = None) -> dict:
             continue
 
         if resp.status_code == 401:
-            rejected = client.headers.get("Authorization", "")
-            rejected_token = rejected.removeprefix("Bearer ") if rejected.startswith("Bearer ") else None
+            rejected = resp.request.headers.get("Authorization", "")
+            rejected_token = (
+                rejected.removeprefix("Bearer ") if rejected.startswith("Bearer ") else None
+            )
             fresh = _load_cached_token()
             if fresh and fresh != rejected_token and _is_token_valid(fresh):
                 # User re-ran `lens-mcp auth` in another shell — adopt the new token without wiping it.
@@ -559,12 +568,15 @@ async def get_schema(ctx: Context) -> str:
     - Never compute a percentile from raw span rows — use aggregate_spans/aggregate_calls
     """
     lc = getattr(getattr(ctx, "request_context", None), "lifespan_context", None)
+    now = time.monotonic()
     if isinstance(lc, dict) and "_schema" in lc:
-        return lc["_schema"]
+        cached_at, cached_text = lc["_schema"]
+        if now - cached_at < _SCHEMA_TTL_S:
+            return cached_text
     data = await _get(ctx, "/schema")
     schema_text = data.get("schema", "") + _CLIENT_NOTES
     if isinstance(lc, dict):
-        lc["_schema"] = schema_text
+        lc["_schema"] = (now, schema_text)
     return schema_text
 
 
@@ -879,10 +891,17 @@ async def _get_capped(ctx: Context, path: str, params: dict, kind: str, fallback
         return await _get(ctx, path, params=params)
     except httpx.HTTPStatusError as e:
         requested = params.get("limit", 0)
-        if e.response.status_code != 422 or requested <= fallback:
+        if e.response.status_code != 422:
             raise
-        advertised = _extract_422_limit_cap(e.response)
-        next_cap = advertised if (advertised is not None and fallback <= advertised < requested) else fallback
+        is_limit_err, advertised = _extract_422_limit_cap(e.response)
+        if not is_limit_err:
+            raise
+        if advertised is not None and 0 < advertised < requested:
+            next_cap = advertised
+        elif requested > fallback:
+            next_cap = fallback
+        else:
+            raise
         _page_caps[kind] = next_cap
         return await _get(ctx, path, params={**params, "limit": next_cap})
 
@@ -1329,7 +1348,9 @@ async def aggregate_calls(
             "node": node,
             "phase": phase or None,
             "event_name": event_name or None,
-            **{k: v for k, v in params.items() if k not in ("limit", "include_total", "include_ee")},
+            **{
+                k: v for k, v in params.items() if k not in ("limit", "include_total", "include_ee")
+            },
         },
         "calls_scanned": len(calls),
         "calls_with_spans": len(measured),
